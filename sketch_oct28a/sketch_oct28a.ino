@@ -6,9 +6,10 @@ const int BTN_PIN = 6;                // Сенсорная кнопка (нап
 const bool BTN_ACTIVE_HIGH = true;    // true для TTP223 (HIGH при касании), false для активного LOW
 
 // ===================== ТАЙМИНГИ КНОПКИ =====================
-const unsigned long DEBOUNCE_MS  = 30;   // Антидребезг
-const unsigned long HOLD_MS      = 350;  // Порог распознавания удержания
-const unsigned long CLICK_GAP_MS = 400;  // Макс. пауза между кликами в серии
+const unsigned long DEBOUNCE_MS    = 30;   // Антидребезг
+const unsigned long HOLD_MS        = 350;  // Порог распознавания удержания (диммирование)
+const unsigned long POWER_HOLD_MS  = 5000; // Удержание для включения / выключения (5 сек)
+const unsigned long CLICK_GAP_MS   = 400;  // Макс. пауза между кликами в серии
 
 // ===================== ЯРКОСТЬ И ДИММИРОВАНИЕ =====================
 const int MIN_BRIGHTNESS         = 14;   // Нижний предел яркости (лампа не гаснет в ноль)
@@ -75,6 +76,8 @@ unsigned long pressStartTime = 0;
 unsigned long lastReleaseTime = 0;
 int clickCount = 0;
 bool holdTriggered = false;
+bool isPureHoldCandidate = false;
+bool powerHoldTriggered = false;
 
 bool isDimming = false;
 bool dimDirUp = true;
@@ -161,9 +164,6 @@ void handleEepromSave(unsigned long now) {
 // ===================== ПЕРЕКЛЮЧЕНИЕ РЕЖИМОВ =====================
 void switchMode(int delta, unsigned long now) {
   if (!isPowerOn) {
-    isPowerOn = true;
-    lastAutoSwitch = now;
-    modeEnterTime = now;
     return;
   }
   isAutoMode = false;
@@ -173,24 +173,23 @@ void switchMode(int delta, unsigned long now) {
 }
 
 void handleClicks(int count, unsigned long now) {
-  if (count == 1) {
-    // 1 короткий: включить (если выключен) или следующий режим
+  if (!isPowerOn) {
+    return; // Из выключенного состояния включаем только удержанием 5 сек
+  }
+  if (count == 2) {
+    // 2 коротких: следующий режим
     switchMode(+1, now);
-  } else if (count == 2) {
-    // 2 коротких: включить (если выключен) или предыдущий режим
-    switchMode(-1, now);
   } else if (count == 3) {
-    // 3 коротких: авторежим (смена режимов по кругу раз в 1 минуту)
-    isPowerOn = true;
+    // 3 коротких: предыдущий режим
+    switchMode(-1, now);
+  } else if (count >= 4) {
+    // 4 коротких: авторежим (смена режимов по кругу раз в 1 минуту)
     isAutoMode = true;
     lastAutoSwitch = now;
     modeEnterTime = now;
     markSettingsDirty(now);
-  } else if (count >= 4) {
-    // 4 коротких: выключить
-    isPowerOn = false;
-    applyRawPwm(0);
   }
+  // 1 короткое нажатие намеренно игнорируется для защиты от случайных касаний
 }
 
 // ===================== ОБРАБОТКА СЕНСОРНОЙ КНОПКИ =====================
@@ -214,6 +213,8 @@ void updateButton(unsigned long now) {
       // Нажатие
       pressStartTime = now;
       holdTriggered = false;
+      powerHoldTriggered = false;
+      isPureHoldCandidate = (clickCount == 0);
     } else {
       // Отпускание
       if (holdTriggered) {
@@ -226,12 +227,13 @@ void updateButton(unsigned long now) {
         clickCount++;
         lastReleaseTime = now;
 
-        // 4-е нажатие выключает сразу, без ожидания паузы
+        // 4-е короткое нажатие включает авторежим сразу, без ожидания паузы
         if (clickCount >= 4) {
           handleClicks(clickCount, now);
           clickCount = 0;
         }
       }
+      isPureHoldCandidate = false;
     }
   }
 
@@ -240,15 +242,26 @@ void updateButton(unsigned long now) {
     if (!holdTriggered && (now - pressStartTime >= HOLD_MS)) {
       holdTriggered = true;
 
-      if (clickCount == 1) {
+      if (clickCount == 1 && isPowerOn) {
         // Жест «1 короткое + удержание»: старт плавной регулировки яркости
-        isPowerOn = true;
         isDimming = true;
         dimDirUp = !lastDimWasUp;   // Меняем направление относительно предыдущего
         lastDimWasUp = dimDirUp;    // Запоминаем текущее направление
         lastDimStepTime = now;
       }
       clickCount = 0;
+    }
+
+    // Простое удержание 5 секунд (без предварительного клика): включить / выключить
+    if (isPureHoldCandidate && !powerHoldTriggered && (now - pressStartTime >= POWER_HOLD_MS)) {
+      powerHoldTriggered = true;
+      isPowerOn = !isPowerOn;
+      if (isPowerOn) {
+        lastAutoSwitch = now;
+        modeEnterTime = now;
+      } else {
+        applyRawPwm(0);
+      }
     }
 
     // Плавный шаг яркости, пока кнопка удерживается
